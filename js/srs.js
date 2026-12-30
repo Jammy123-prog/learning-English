@@ -26,6 +26,10 @@ function EVSettings() {
 function EVDirt() {
   if (typeof EVSync !== "undefined" && EVSync) EVSync.push();
 }
+/* 生词本变化广播：收藏/移出后通知页面刷新统计栏计数 */
+function emitVocabChanged() {
+  try { document.dispatchEvent(new CustomEvent("ev:vocab-changed")); } catch (e) {}
+}
 
 const SRS = (() => {
   const KEY = "ev_srs";
@@ -109,12 +113,12 @@ const SRS = (() => {
         if (meta && !WORDS.some(x => x.w === w) && !FULL_SET.has(w)) {
           if (!st.extra[w]) st.extra[w] = meta;
         }
-        save(); return true;
+        save(); emitVocabChanged(); return true;
       }
-      if (!st.cards[w].starred) { st.cards[w].starred = true; save(); return true; }
+      if (!st.cards[w].starred) { st.cards[w].starred = true; save(); emitVocabChanged(); return true; }
       return false;
     },
-    /* 生词本清单：全部 starred 卡片 + 词库元数据（供弹层展示/管理） */
+    /* 生词本清单：全部 starred 卡片 + 词库元数据（供弹层展示/管理/详情与笔记） */
     vocabList() {
       const meta = new Map(poolFor("全部").map(x => [x.w, x]));
       const out = [];
@@ -127,11 +131,23 @@ const SRS = (() => {
           ipa: (m && m.ipa) || "",
           pos: (m && m.pos) || "",
           def: (m && (m.def || m.exZh)) || "（未收录释义）",
+          ex: (m && m.ex) || "",
+          exZh: (m && m.exZh) || "",
           lv: (m && (m.lv || (typeof m.lvs === "string" ? m.lvs.split(",")[0] : ""))) || "收藏",
-          reps: c.reps | 0, due: c.due || 0
+          note: c.note || "",
+          reps: c.reps | 0, due: c.due || 0,
+          ivl: c.ivl | 0, ef: c.ef || 2.5, lapses: c.lapses | 0
         });
       }
       return out.sort((a, b) => a.w.localeCompare(b.w));
+    },
+    /* 生词本笔记：保存在卡片上（随 ev_srs 云同步），空串即清除 */
+    setNote(w, text) {
+      const c = st.cards[w];
+      if (!c) return false;
+      const t = String(text == null ? "" : text).slice(0, 2000);
+      if (t) c.note = t; else delete c.note;
+      save(); return true;
     },
     /* 移出生词本：未学过的卡直接删除；学过的保留复习进度，仅取消收藏 */
     removeVocab(w) {
@@ -139,7 +155,7 @@ const SRS = (() => {
       if (!c || !c.starred) return false;
       if ((c.reps | 0) === 0) delete st.cards[w];
       else c.starred = false;
-      save(); return true;
+      save(); emitVocabChanged(); return true;
     },
     /* 每日队列：到期复习优先，其后补足新词。
        预算按「级别 × 日期」独立计算（切换级别即获得该级别当日全新预算）：

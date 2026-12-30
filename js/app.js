@@ -45,6 +45,15 @@ function initReveal() {
   setTimeout(() => document.querySelectorAll(".rv:not(.in)").forEach(el => el.classList.add("in")), 1400);
 }
 
+/* ---------- 生词本变化 → 实时刷新统计栏计数（单词页 #q-vocab / 首页 #n-vocab） ---------- */
+document.addEventListener("ev:vocab-changed", () => {
+  const n = SRS.vocabList().length;
+  ["q-vocab", "n-vocab"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = n;
+  });
+});
+
 /* ---------- 已掌握单词列表（Anki 式浏览弹层，单词页 / 首页共用） ---------- */
 const MasteredList = (() => {
   let mask = null;
@@ -112,36 +121,109 @@ const MasteredList = (() => {
   return { open, close };
 })();
 
-/* ---------- 生词本管理弹层（单词页/阅读页/搜索收藏统一入本；Anki 式浏览） ---------- */
+/* ---------- 生词本管理弹层（单词页/阅读页/搜索收藏统一入本；Anki 式浏览 + 点开详情记笔记） ---------- */
 const VocabBank = (() => {
   let mask = null;
+  let openW = null;          // 当前展开详情的单词
+  let rerender = () => {};   // open() 时绑定
+  const noteTimers = {};     // 笔记自动保存防抖
 
-  function rowHtml(x) {
-    const st = x.reps === 0
-      ? '<span class="ml-due warn">待学习 · 明日入队</span>'
-      : (x.due <= Date.now() ? '<span class="ml-due warn">已到期 · 待复习</span>' : '<span class="ml-due">复习中</span>');
-    return '<div class="ml-row" data-w="' + escHtml(x.w) + '">'
-      + '<div class="ml-top">'
-      +   '<span class="ml-w">' + escHtml(x.w) + "</span>"
-      +   (x.ipa ? '<span class="ml-ipa">' + escHtml(x.ipa) + "</span>" : "")
+  function fmtDue(due, reps) {
+    if ((reps | 0) === 0) return "待学习 · 明日入队";
+    if (due <= Date.now()) return "已到期 · 待复习";
+    return "下次复习 · " + dateStr(due);
+  }
+
+  function detailHtml(x) {
+    return '<div class="vb-detail" data-detail="' + escHtml(x.w) + '">'
+      + '<div class="vb-d-head">'
+      +   '<div class="vb-d-word">'
+      +     '<span class="vb-d-w">' + escHtml(x.w) + "</span>"
+      +     (x.ipa ? '<span class="vb-d-ipa">' + escHtml(x.ipa) + "</span>" : "")
+      +     '<button class="vb-btn" data-vb="say" data-w="' + escHtml(x.w) + '">' + ICONS.speaker + "<span>发音</span></button>"
+      +   "</div>"
       +   '<span class="chip ' + lvClass(x.lv) + '">' + escHtml(x.lv) + "</span>"
-      +   st
       + "</div>"
-      + '<div class="ml-def">' + (x.pos ? '<span class="ml-pos">' + escHtml(x.pos) + "</span>" : "") + escHtml(x.def) + "</div>"
-      + '<div class="vb-acts">'
-      +   '<button class="vb-btn" data-vb="say" data-w="' + escHtml(x.w) + '">' + ICONS.speaker + "<span>发音</span></button>"
+      + '<div class="vb-d-def">' + (x.pos ? '<span class="ml-pos">' + escHtml(x.pos) + "</span>" : "") + escHtml(x.def) + "</div>"
+      + (x.ex
+        ? '<div class="vb-d-ex"><p class="vb-d-ex-en">' + escHtml(x.ex) + "</p>"
+          + (x.exZh ? '<p class="vb-d-ex-zh">' + escHtml(x.exZh) + "</p>" : "") + "</div>"
+        : "")
+      + '<div class="vb-d-stat">'
+      +   "<span>复习 " + (x.reps | 0) + " 次</span>"
+      +   "<span>间隔 " + (x.ivl | 0) + " 天</span>"
+      +   (x.lapses ? "<span>遗忘 " + (x.lapses | 0) + " 次</span>" : "")
+      +   "<span>" + fmtDue(x.due, x.reps) + "</span>"
+      + "</div>"
+      + '<textarea class="vb-note" data-note="' + escHtml(x.w) + '" rows="3" '
+      +   'placeholder="记点笔记：联想、搭配、易错点…（自动保存，随账号云同步）" '
+      +   'spellcheck="false">' + escHtml(x.note || "") + "</textarea>"
+      + '<div class="vb-d-foot">'
+      +   '<span class="vb-saved" data-saved="' + escHtml(x.w) + '">已保存 ✓</span>'
       +   '<button class="vb-btn vb-del" data-vb="del" data-w="' + escHtml(x.w) + '">' + ICONS.cross + "<span>移出生词本</span></button>"
       + "</div>"
       + "</div>";
   }
 
+  function rowHtml(x) {
+    const st = (x.reps | 0) === 0
+      ? '<span class="ml-due warn">待学习</span>'
+      : (x.due <= Date.now() ? '<span class="ml-due warn">待复习</span>' : '<span class="ml-due">复习中</span>');
+    return '<div class="ml-row' + (openW === x.w ? " open" : "") + '" data-row="' + escHtml(x.w) + '">'
+      + '<div class="ml-top">'
+      +   '<span class="ml-arrow">' + (openW === x.w ? "▾" : "▸") + "</span>"
+      +   '<span class="ml-w">' + escHtml(x.w) + "</span>"
+      +   (x.ipa ? '<span class="ml-ipa">' + escHtml(x.ipa) + "</span>" : "")
+      +   (x.note ? '<span class="ml-hasnote" title="有笔记">' + ICONS.edit + "</span>" : "")
+      +   '<span class="chip ' + lvClass(x.lv) + '">' + escHtml(x.lv) + "</span>"
+      +   st
+      + "</div>"
+      + '<div class="ml-def">' + (x.pos ? '<span class="ml-pos">' + escHtml(x.pos) + "</span>" : "") + escHtml(x.def) + "</div>"
+      + (openW === x.w ? detailHtml(x) : "")
+      + "</div>";
+  }
+
+  function toggleDetail(w) {
+    openW = (openW === w) ? null : w;
+    rerender();
+    if (openW) {
+      const ta = mask.querySelector('.vb-note[data-note="' + CSS.escape(openW) + '"]');
+      if (ta) ta.focus();
+    }
+  }
+
+  function saveNote(w, ta) {
+    clearTimeout(noteTimers[w]);
+    noteTimers[w] = setTimeout(() => {
+      SRS.setNote(w, ta.value);
+      const tip = mask.querySelector('[data-saved="' + CSS.escape(w) + '"]');
+      if (tip) { tip.classList.add("on"); setTimeout(() => tip.classList.remove("on"), 1600); }
+      /* 行首的「有笔记」标记随保存刷新 */
+      const row = mask.querySelector('[data-row="' + CSS.escape(w) + '"]');
+      if (row) {
+        let mark = row.querySelector(".ml-hasnote");
+        if (ta.value.trim() && !mark) {
+          mark = document.createElement("span");
+          mark.className = "ml-hasnote"; mark.title = "有笔记"; mark.innerHTML = ICONS.edit;
+          const top = row.querySelector(".ml-top");
+          if (top) top.insertBefore(mark, top.querySelector(".chip"));
+        } else if (!ta.value.trim() && mark) mark.remove();
+      }
+    }, 500);
+  }
+
   function renderList(listEl, countEl, items, kw) {
     const q = (kw || "").trim().toLowerCase();
-    const hit = q ? items.filter(x => x.w.toLowerCase().includes(q) || (x.def || "").toLowerCase().includes(q)) : items;
+    const hit = q ? items.filter(x =>
+      x.w.toLowerCase().includes(q)
+      || (x.def || "").toLowerCase().includes(q)
+      || (x.ex || "").toLowerCase().includes(q)
+      || (x.note || "").toLowerCase().includes(q)
+    ) : items;
     countEl.textContent = q ? hit.length + " / " + items.length : items.length;
     listEl.innerHTML = hit.length
       ? hit.map(rowHtml).join("")
-      : '<div class="ml-empty">' + (items.length ? "没有匹配「" + escHtml(q) + "」的单词" : "生词本还是空的 —— 单词卡、阅读页与取词气泡里都可以收藏") + "</div>";
+      : '<div class="ml-empty">' + (items.length ? "没有匹配「" + escHtml(q) + "」的单词/笔记" : "生词本还是空的 —— 单词卡、阅读页与取词气泡里都可以收藏") + "</div>";
   }
 
   function open() {
@@ -161,14 +243,14 @@ const VocabBank = (() => {
       +   "</div>"
       +   '<button class="ml-close" data-vb="close" aria-label="关闭">✕</button>'
       + "</div>"
-      + '<div class="ml-search"><input id="vb-q" type="search" placeholder="筛选单词或释义…" autocomplete="off" spellcheck="false"></div>'
+      + '<div class="ml-search"><input id="vb-q" type="search" placeholder="搜索单词 / 释义 / 笔记…" autocomplete="off" spellcheck="false"></div>'
       + '<div class="ml-list" id="vb-list"></div>'
-      + '<p class="ml-note">单词卡、阅读词汇栏、悬浮取词与搜索详情收藏的词统一进入本生词本；新词次日开始复习，移出后未学过的卡片一并删除。</p>'
+      + '<p class="ml-note">点击单词展开详情并记笔记；单词卡、阅读词汇栏、悬浮取词与搜索详情收藏的词统一进入本生词本。</p>'
       + "</div>";
     const listEl = mask.querySelector("#vb-list");
     const countEl = mask.querySelector("#vb-count");
     const qIn = mask.querySelector("#vb-q");
-    const rerender = () => {
+    rerender = () => {
       const cur = SRS.vocabList();
       renderList(listEl, countEl, cur, qIn.value);
     };
@@ -176,14 +258,26 @@ const VocabBank = (() => {
     mask.querySelector("[data-vb='close']").addEventListener("click", close);
     listEl.addEventListener("click", e => {
       const b = e.target.closest(".vb-btn");
-      if (!b) return;
-      const w = b.dataset.w;
-      if (b.dataset.vb === "say") {
-        if (!TTS.speak(w)) toast("当前浏览器不支持语音合成");
-      } else if (SRS.removeVocab(w)) {
-        toast("已移出生词本");
-        rerender();
+      if (b) {
+        const w = b.dataset.w;
+        if (b.dataset.vb === "say") {
+          if (!TTS.speak(w)) toast("当前浏览器不支持语音合成");
+        } else if (SRS.removeVocab(w)) {
+          clearTimeout(noteTimers[w]); delete noteTimers[w];
+          if (openW === w) openW = null;
+          toast("已移出生词本");
+          rerender();
+        }
+        return;
       }
+      /* 点行（非输入区/按钮）展开或收起详情 */
+      if (e.target.closest("textarea") || e.target.closest("a")) return;
+      const row = e.target.closest(".ml-row[data-row]");
+      if (row) toggleDetail(row.dataset.row);
+    });
+    listEl.addEventListener("input", e => {
+      const ta = e.target.closest("textarea.vb-note");
+      if (ta) saveNote(ta.dataset.note, ta);
     });
     renderList(listEl, countEl, items, "");
     mask.classList.add("show");
